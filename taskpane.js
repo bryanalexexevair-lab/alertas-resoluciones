@@ -14,6 +14,8 @@
   let selectionCheckToken = 0;
   let selectionPollTimer = null;
   let selectionPollInFlight = false;
+  let selectionPollFailures = 0;
+  let selectionPollNotBefore = 0;
   let lastPolledSelectionKey = "";
   let storageKey = STORAGE_KEY;
 
@@ -68,11 +70,11 @@
 
   async function registerActivationHandler() {
     if (activationHandlerReady) return;
-    setSheetStatus("v1.10: comprobando si Excel admite la detección de cambios…");
-    if (!Office.context.requirements.isSetSupported("ExcelApi", "1.10")) {
-      throw new Error("Esta sesión de Excel no informa compatibilidad con ExcelApi 1.10.");
+    setSheetStatus("v1.11: conectando los detectores de cambios…");
+    if (!Office.context.requirements.isSetSupported("ExcelApi", "1.9")) {
+      throw new Error("Esta sesión de Excel no informa compatibilidad con ExcelApi 1.9.");
     }
-    setSheetStatus("v1.10: esperando respuesta de Excel para conectar el detector…");
+    setSheetStatus("v1.11: esperando respuesta de Excel para conectar los detectores…");
     await Excel.run(async (context) => {
       context.workbook.worksheets.onActivated.add(onWorksheetActivated);
       context.workbook.worksheets.onChanged.add(onWorksheetChanged);
@@ -80,7 +82,7 @@
     });
     activationHandlerReady = true;
     changeHandlerReady = true;
-    setSheetStatus("v1.10: Excel respondió y el detector quedó conectado; identificando la hoja…", "ready");
+    setSheetStatus("v1.11: Excel respondió y los detectores quedaron conectados; identificando la hoja…", "ready");
   }
 
   async function onWorksheetActivated() {
@@ -120,7 +122,7 @@
         if (activeSheetId === monthlySheet.id) {
           await checkCurrentSelection(monthlySheet.id);
           startSelectionPolling();
-          setSelectionStatus("Revisión de E activa: comprobando la celda seleccionada cada segundo.", "ready");
+          setSelectionStatus("Revisión de E activa: comprobando selección y cambios confirmados.", "ready");
         }
       } else {
         stopSelectionPolling();
@@ -133,7 +135,7 @@
 
   function startSelectionPolling() {
     if (selectionPollTimer !== null) return;
-    selectionPollTimer = window.setInterval(pollSelectedCell, 1000);
+    selectionPollTimer = window.setInterval(pollSelectedCell, 500);
     pollSelectedCell();
   }
 
@@ -144,7 +146,7 @@
   }
 
   async function pollSelectedCell() {
-    if (!enabled || !changeHandlerReady || !activeSheetId || selectionPollInFlight) return;
+    if (!enabled || !changeHandlerReady || !activeSheetId || selectionPollInFlight || Date.now() < selectionPollNotBefore) return;
     selectionPollInFlight = true;
     try {
       const selection = await Excel.run(async (context) => {
@@ -156,12 +158,22 @@
         return { worksheetId: sheet.id, address: range.address };
       });
       if (selection.worksheetId !== activeSheetId) return;
-      const key = selection.worksheetId + "|" + selection.address;
+      const hadPollFailures = selectionPollFailures > 0;
+      selectionPollFailures = 0;
+      selectionPollNotBefore = 0;
+      if (hadPollFailures) setSelectionStatus("Revisión de E activa: comprobando selección y cambios confirmados.", "ready");
+      const key = makeSelectionKey(selection.worksheetId, selection.address);
       if (key === lastPolledSelectionKey) return;
       lastPolledSelectionKey = key;
       await onWorksheetSelectionChanged(selection);
     } catch (error) {
-      setSelectionStatus("No pude revisar la selección de E: " + safeError(error), "error");
+      selectionPollFailures += 1;
+      if (isTemporaryExcelEditingError(error)) {
+        selectionPollNotBefore = Date.now() + 900;
+        setSelectionStatus("Excel está editando; revisaré E al confirmar la celda.", "ready");
+      } else if (selectionPollFailures >= 4) {
+        setSelectionStatus("Excel está ocupado; E se revisará en cuanto responda.");
+      }
     } finally {
       selectionPollInFlight = false;
     }
@@ -177,7 +189,7 @@
       return { worksheetId: sheet.id, address: range.address };
     });
     if (selection.worksheetId !== sheetId || activeSheetId !== sheetId) return;
-    lastPolledSelectionKey = selection.worksheetId + "|" + selection.address;
+    lastPolledSelectionKey = makeSelectionKey(selection.worksheetId, selection.address);
     await onWorksheetSelectionChanged(selection);
   }
 
@@ -191,6 +203,11 @@
     if (!match || match[1].toUpperCase() !== targetColumn.toUpperCase()) return 0;
     const row = Number(match[2]);
     return row >= 2 ? row : 0;
+  }
+
+  function makeSelectionKey(worksheetId, address) {
+    const cedulaRow = parseSelectedCellRow(address, "E");
+    return worksheetId + "|" + (cedulaRow ? "E" + cedulaRow : String(address || "").replace(/\$/g, "").toUpperCase());
   }
 
   function parseColumnRows(address, targetColumn) {
@@ -212,33 +229,77 @@
 
   async function onWorksheetChanged(event) {
     if (!enabled || !changeHandlerReady || event.source !== "Local") return;
+    const cedulaRows = parseColumnRows(event.address, "E");
     const statusRows = parseStatusRows(event.address);
-    if (!statusRows.length) return;
-    setSheetStatus("Cambio local en " + event.address + "; identificando la hoja…");
+    if (!statusRows.length && !cedulaRows.length) return;
+    setSheetStatus("Cambio local en " + event.address + "; revisando la fila…");
     let sheetName = "";
     try {
-      sheetName = await getMonthlySheetName(event.worksheetId);
+      sheetName = await retryWhileExcelEditing(() => getMonthlySheetName(event.worksheetId));
     } catch (error) {
-      setSheetStatus("No pude identificar la hoja modificada: " + safeError(error), "error");
+      const retryEvent = { source: event.source, address: event.address, worksheetId: event.worksheetId };
+      queueRetry(() => onWorksheetChanged(retryEvent), "la fila " + event.address, 0);
       return;
     }
     if (!sheetName) {
       setSheetStatus("Detecté el cambio, pero esa hoja no tiene nombre mensual o encabezados compatibles.");
       return;
     }
-    for (const rowNumber of statusRows) {
-      try {
-        const alertData = await findConflicts(event.worksheetId, sheetName, rowNumber);
-        if (alertData) {
-          setSheetStatus("Encontré resoluciones opuestas para " + alertData.id + ". Mostrando alerta.", "ready");
-          await openAlert(alertData);
-        } else {
-          setSheetStatus("Revisé " + sheetName + " · F" + rowNumber + ": no hay resolución opuesta de otro usuario.", "ready");
-        }
-      } catch (error) {
-        setSheetStatus("No pude revisar la resolución: " + safeError(error), "error");
-      }
+    for (const rowNumber of cedulaRows.slice(0, 1)) {
+      const token = ++selectionCheckToken;
+      processCedulaRow(event.worksheetId, sheetName, rowNumber, token).catch(() => {
+        queueRetry(() => processCedulaRow(event.worksheetId, sheetName, rowNumber, token), "la cédula E" + rowNumber, 0);
+      });
     }
+    for (const rowNumber of statusRows) {
+      processResolutionRow(event.worksheetId, sheetName, rowNumber).catch(() => {
+        queueRetry(() => processResolutionRow(event.worksheetId, sheetName, rowNumber), "la resolución F" + rowNumber, 0);
+      });
+    }
+  }
+
+  async function processCedulaRow(sheetId, sheetName, rowNumber, token) {
+    if (token !== selectionCheckToken) return;
+    const history = await retryWhileExcelEditing(() => findCedulaHistory(sheetId, sheetName, rowNumber));
+    if (token !== selectionCheckToken) return;
+    selectionPollFailures = 0;
+    selectionPollNotBefore = 0;
+    if (history) {
+      setSelectionStatus("Cédula confirmada en E" + rowNumber + "; mostrando antecedentes.", "ready");
+      lastPolledSelectionKey = makeSelectionKey(sheetId, "E" + rowNumber);
+      await showDuplicateNotice(history, token);
+    } else {
+      setSelectionStatus("Cédula confirmada en E" + rowNumber + "; sin antecedentes.", "ready");
+      await clearDuplicateNotice(token);
+    }
+  }
+
+  async function processResolutionRow(sheetId, sheetName, rowNumber) {
+    const alertData = await retryWhileExcelEditing(() => findConflicts(sheetId, sheetName, rowNumber));
+    if (alertData) {
+      setSheetStatus("Encontré resoluciones opuestas para " + alertData.id + ". Mostrando alerta.", "ready");
+      openAlert(alertData).catch(() => showInlineAlert(alertData));
+    } else {
+      setSheetStatus("Revisé " + sheetName + " · F" + rowNumber + ": no hay resolución opuesta de otro usuario.", "ready");
+    }
+  }
+
+  function queueRetry(task, label, attempt) {
+    if (!enabled) return;
+    const delay = Math.min(500 * Math.pow(2, Math.min(attempt, 5)), 10000);
+    if (label.indexOf("resolución F") >= 0 || label.indexOf("fila F") >= 0) {
+      setSheetStatus("Excel está ocupado; la edición sigue libre y reintentaré " + label + ".", "ready");
+    } else {
+      setSelectionStatus("Excel está ocupado; la edición sigue libre y reintentaré " + label + ".", "ready");
+    }
+    window.setTimeout(async () => {
+      if (!enabled) return;
+      try {
+        await task();
+      } catch (_) {
+        queueRetry(task, label, attempt + 1);
+      }
+    }, delay);
   }
 
   async function onWorksheetSelectionChanged(event) {
@@ -250,20 +311,23 @@
       return;
     }
     try {
-      const sheetName = await getMonthlySheetName(event.worksheetId);
+      const sheetName = await retryWhileExcelEditing(() => getMonthlySheetName(event.worksheetId));
       if (token !== selectionCheckToken) return;
       if (!sheetName) {
         await clearDuplicateNotice(token);
         return;
       }
-      const history = await findCedulaHistory(event.worksheetId, sheetName, rowNumber);
+      const history = await retryWhileExcelEditing(() => findCedulaHistory(event.worksheetId, sheetName, rowNumber));
       if (token !== selectionCheckToken) return;
       if (history) await showDuplicateNotice(history, token);
       else await clearDuplicateNotice(token);
     } catch (error) {
       if (token === selectionCheckToken) {
-        setSheetStatus("No pude revisar la cédula seleccionada: " + safeError(error), "error");
-        await clearDuplicateNotice(token);
+        if (isTemporaryExcelEditingError(error)) {
+          setSelectionStatus("Excel está editando; revisaré E al confirmar la celda.", "ready");
+        } else {
+          setSelectionStatus("E se revisará en cuanto Excel responda.");
+        }
       }
     }
   }
@@ -272,13 +336,8 @@
     return Excel.run(async (context) => {
       const sheet = context.workbook.worksheets.getItem(sheetId);
       sheet.load("name");
-      await context.sync();
-      if (!isMonthlyName(sheet.name) || sheet.name !== sheetName) return null;
       const headerRanges = ["B1", "E1", "F1", "G1"].map((address) => sheet.getRange(address));
       headerRanges.forEach((range) => range.load("text"));
-      await context.sync();
-      if (!isExpectedHeaders(headerRanges.map((range) => range.text[0][0]))) return null;
-
       const currentNameRange = sheet.getRange("B" + rowNumber);
       const currentIdRange = sheet.getRange("E" + rowNumber);
       currentNameRange.load("text");
@@ -286,6 +345,8 @@
       const used = sheet.getUsedRange(true);
       used.load("rowIndex,rowCount");
       await context.sync();
+      if (!isMonthlyName(sheet.name) || sheet.name !== sheetName) return null;
+      if (!isExpectedHeaders(headerRanges.map((range) => range.text[0][0]))) return null;
       const currentId = currentIdRange.text[0][0] || "";
       const idKey = normalizedId(currentId);
       if (!idKey) return null;
@@ -411,11 +472,10 @@
     return Excel.run(async (context) => {
       const sheet = context.workbook.worksheets.getItem(sheetId);
       sheet.load("name");
-      await context.sync();
-      if (!isMonthlyName(sheet.name)) return "";
       const headerRanges = ["B1", "E1", "F1", "G1"].map((address) => sheet.getRange(address));
       headerRanges.forEach((range) => range.load("text"));
       await context.sync();
+      if (!isMonthlyName(sheet.name)) return "";
       return isExpectedHeaders(headerRanges.map((range) => range.text[0][0])) ? sheet.name : "";
     });
   }
@@ -424,17 +484,15 @@
     return Excel.run(async (context) => {
       const sheet = context.workbook.worksheets.getItem(sheetId);
       sheet.load("name");
-      await context.sync();
-      if (!isMonthlyName(sheet.name) || sheet.name !== sheetName) return null;
       const headerRanges = ["B1", "E1", "F1", "G1"].map((address) => sheet.getRange(address));
       headerRanges.forEach((range) => range.load("text"));
-      await context.sync();
-      if (!isExpectedHeaders(headerRanges.map((range) => range.text[0][0]))) return null;
       const currentRanges = ["B", "E", "F", "G"].map((column) => sheet.getRange(column + rowNumber));
       currentRanges.forEach((range) => range.load("text"));
       const used = sheet.getUsedRange(true);
       used.load("rowIndex,rowCount");
       await context.sync();
+      if (!isMonthlyName(sheet.name) || sheet.name !== sheetName) return null;
+      if (!isExpectedHeaders(headerRanges.map((range) => range.text[0][0]))) return null;
 
       const currentCells = currentRanges.map((range) => range.text[0][0] || "");
       const currentName = currentCells[0];
@@ -532,6 +590,23 @@
 
   function safeError(error) {
     return error && error.message ? error.message : "error desconocido";
+  }
+
+  function isTemporaryExcelEditingError(error) {
+    const message = safeError(error).toLowerCase();
+    return /edit mode|editing|selection changed|cell is being edited|modo de edici[oó]n|celda est[aá] en edici[oó]n/.test(message);
+  }
+
+  async function retryWhileExcelEditing(operation) {
+    const delays = [100, 220, 400];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (!isTemporaryExcelEditingError(error) || attempt >= delays.length) throw error;
+        await new Promise((resolve) => window.setTimeout(resolve, delays[attempt]));
+      }
+    }
   }
 
   function workbookStorageKey() {
